@@ -1,0 +1,425 @@
+<!doctype html><html lang="uk"><meta charset="utf-8"><title>Lab003_ParallelComputing</title><style>body{max-width:950px;margin:4% auto;padding:0 4%;font:18px/1.5 Georgia,serif;color:#15273a}h1,h2,h3{font-family:system-ui;color:#124e64}img{width:100%}pre{font:14px/1.45 monospace;background:#eff4f6;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere}summary{cursor:pointer;padding:10px}@media print{pre{font-size:9pt}}</style><h1>Звіт до лабораторної роботи №3</h1><h2>Багатопоточність.</h2><p>Ілля Смирнов · ПЗПІ-23-10 · Варіант 19</p><h2>1. Мета роботи</h2><p>Отримання студентами практичних навичок створення та реалізації: інструментів паралелізму – горутин, каналів, конвеєрів, загальної пам’яті та загальні змінні.</p><h2>2. Завдання та реалізація</h2><p>1. Пакет numfile: сформувати файл із квадратних коренів невід’ємних цілих чисел; прочитати його, обчислити суму найбільшого та найменшого компонентів (умова Б, n=9). Погані дані повертають error; окремо показано відновлення після тестової паніки.</p><p>2. Пакет filmfile: CSV-файл структур «Фільм» (назва, режисер, країна, ознака прибутковості); читання, видалення K елементів починаючи з N, вставка нового запису на позицію InsertK, повторне читання. Позиції нумеруються з 1.</p><p>3. Пакет roots: рівняння 5 sin(x) − cos(x) = 0, [-6;4], ε=10⁻⁵. Сканування кроком 0,1 локалізує корені; прості ітерації та метод посічених виконуються в окремих горутинах. Канал передає результати, WaitGroup координує завершення; результати впорядковано після отримання. Порівняння кількості ітерацій, нев&#x27;язки та абсолютної похибки відносно аналітичного кореня atan(1/5)+kπ.</p><h2>3. Програмний код</h2><p>Команда запуску в каталозі проєкту — <code>go run .</code>. Перевірка — <code>go test ./...</code>.</p><details open><summary>filmfile/films.go</summary><pre>// Package filmfile зберігає структуровані дані про фільми у CSV.
+package filmfile
+
+import (
+	&quot;Lab003_ParallelComputing/numfile&quot;
+	&quot;encoding/csv&quot;
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;os&quot;
+	&quot;strconv&quot;
+)
+
+type Film struct {
+	Title, Director, Country string
+	Profitable               bool
+}
+
+func Write(path string, films []Film) error {
+	return numfile.Recover(func() error {
+		f, e := os.Create(path)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		w := csv.NewWriter(f)
+		if e = w.Write([]string{&quot;Назва&quot;, &quot;Режисер&quot;, &quot;Країна&quot;, &quot;Прибутковий&quot;}); e != nil {
+			return e
+		}
+		for _, v := range films {
+			if e = w.Write([]string{v.Title, v.Director, v.Country, strconv.FormatBool(v.Profitable)}); e != nil {
+				return e
+			}
+		}
+		w.Flush()
+		return w.Error()
+	})
+}
+func Read(path string) (films []Film, err error) {
+	err = numfile.Recover(func() error {
+		f, e := os.Open(path)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		r := csv.NewReader(f)
+		r.FieldsPerRecord = 4
+		rows, e := r.ReadAll()
+		if e != nil {
+			return e
+		}
+		if len(rows) == 0 {
+			return errors.New(&quot;файл порожній&quot;)
+		}
+		if rows[0][0] != &quot;Назва&quot; || rows[0][1] != &quot;Режисер&quot; || rows[0][2] != &quot;Країна&quot; || rows[0][3] != &quot;Прибутковий&quot; {
+			return errors.New(&quot;невірний заголовок CSV&quot;)
+		}
+		for i, row := range rows[1:] {
+			b, e := strconv.ParseBool(row[3])
+			if e != nil {
+				return fmt.Errorf(&quot;рядок %d: %w&quot;, i+2, e)
+			}
+			films = append(films, Film{row[0], row[1], row[2], b})
+		}
+		return nil
+	})
+	return
+}
+func Delete(films []Film, n, k int) ([]Film, error) {
+	if n &lt; 1 || n &gt; len(films)+1 || k &lt; 0 || k &gt; len(films)-(n-1) {
+		return nil, errors.New(&quot;некоректні N або K&quot;)
+	}
+	return append(append([]Film{}, films[:n-1]...), films[n-1+k:]...), nil
+}
+func Insert(films []Film, k int, film Film) ([]Film, error) {
+	if k &lt; 1 || k &gt; len(films)+1 {
+		return nil, errors.New(&quot;некоректний номер вставки&quot;)
+	}
+	r := append([]Film{}, films[:k-1]...)
+	r = append(r, film)
+	return append(r, films[k-1:]...), nil
+}
+</pre></details><details open><summary>main.go</summary><pre>package main
+
+import (
+	&quot;Lab003_ParallelComputing/filmfile&quot;
+	&quot;Lab003_ParallelComputing/numfile&quot;
+	&quot;Lab003_ParallelComputing/roots&quot;
+	&quot;encoding/json&quot;
+	&quot;fmt&quot;
+	&quot;os&quot;
+	&quot;path/filepath&quot;
+	&quot;strings&quot;
+)
+
+type Input struct {
+	Numbers                   []int
+	Films                     []filmfile.Film
+	DeleteN, DeleteK, InsertK int
+	NewFilm                   filmfile.Film
+}
+
+func showFilms(f []filmfile.Film) {
+	for i, v := range f {
+		fmt.Printf(&quot;%d. %s | %s | %s | прибутковий: %t\n&quot;, i+1, v.Title, v.Director, v.Country, v.Profitable)
+	}
+}
+func run(in Input, out string) error {
+	if e := os.MkdirAll(out, 0755); e != nil {
+		return e
+	}
+	fmt.Println(&quot;Лабораторна робота №3 — варіант 19&quot;)
+	fmt.Println(&quot;\n1. Числовий файл&quot;)
+	path := filepath.Join(out, &quot;numbers.txt&quot;)
+	if e := numfile.WriteRoots(path, in.Numbers); e != nil {
+		return e
+	}
+	v, e := numfile.Read(path)
+	if e != nil {
+		return e
+	}
+	fmt.Println(&quot;Квадратні корені:&quot;, v)
+	s, e := numfile.MinMaxSum(v)
+	if e != nil {
+		return e
+	}
+	fmt.Printf(&quot;Сума найбільшого і найменшого: %.8f\n&quot;, s)
+	fmt.Println(&quot;Демонстрація recover:&quot;, numfile.Recover(func() error { panic(&quot;тестова паніка&quot;) }))
+	fmt.Println(&quot;\n2. Текстовий файл&quot;)
+	p := filepath.Join(out, &quot;films.csv&quot;)
+	if e = filmfile.Write(p, in.Films); e != nil {
+		return e
+	}
+	f, e := filmfile.Read(p)
+	if e != nil {
+		return e
+	}
+	fmt.Println(&quot;Початковий файл:&quot;)
+	showFilms(f)
+	f, e = filmfile.Delete(f, in.DeleteN, in.DeleteK)
+	if e != nil {
+		return e
+	}
+	f, e = filmfile.Insert(f, in.InsertK, in.NewFilm)
+	if e != nil {
+		return e
+	}
+	p = filepath.Join(out, &quot;films_updated.csv&quot;)
+	if e = filmfile.Write(p, f); e != nil {
+		return e
+	}
+	f, e = filmfile.Read(p)
+	if e != nil {
+		return e
+	}
+	fmt.Println(&quot;Змінений файл:&quot;)
+	showFilms(f)
+	fmt.Println(&quot;\n3. Паралельні чисельні методи&quot;)
+	intervals, e := roots.Scan(-6, 4, 0.1)
+	if e != nil {
+		return e
+	}
+	var b strings.Builder
+	fmt.Fprintln(&amp;b, &quot;5*sin(x)-cos(x)=0; [-6;4]; epsilon=1e-5; крок сканування=0.1&quot;)
+	fmt.Fprintln(&amp;b, &quot;Інтервал | Метод | Корінь | Ітерації | |f(x)| | Абсолютна похибка&quot;)
+	failed := false
+	for _, r := range roots.Parallel(intervals) {
+		if r.Err != nil {
+			failed = true
+			fmt.Fprintf(&amp;b, &quot;[%.2f;%.2f] | %s | %v\n&quot;, r.Interval.A, r.Interval.B, r.Method, r.Err)
+			continue
+		}
+		fmt.Fprintf(&amp;b, &quot;[%.2f;%.2f] | %s | %.10f | %d | %.3e | %.3e\n&quot;, r.Interval.A, r.Interval.B, r.Method, r.X, r.Iterations, r.Residual, r.ExactError)
+	}
+	fmt.Fprintln(&amp;b, &quot;Точний розв&#x27;язок: x=atan(1/5)+k*pi; у межах [-6;4].&quot;)
+	fmt.Print(b.String())
+	if e = os.WriteFile(filepath.Join(out, &quot;roots.txt&quot;), []byte(b.String()), 0644); e != nil {
+		return e
+	}
+	if failed {
+		return fmt.Errorf(&quot;один із методів не збігся&quot;)
+	}
+	return nil
+}
+func main() {
+	path := &quot;input.json&quot;
+	if len(os.Args) &gt; 1 {
+		path = os.Args[1]
+	}
+	out := &quot;output&quot;
+	if len(os.Args) &gt; 2 {
+		out = os.Args[2]
+	}
+	data, e := os.ReadFile(path)
+	var in Input
+	if e == nil {
+		e = json.Unmarshal(data, &amp;in)
+	}
+	if e == nil {
+		e = run(in, out)
+	}
+	if e != nil {
+		fmt.Fprintln(os.Stderr, &quot;Помилка:&quot;, e)
+		os.Exit(1)
+	}
+}
+</pre></details><details open><summary>numfile/numbers.go</summary><pre>// Package numfile працює з файлами числових даних.
+package numfile
+
+import (
+	&quot;bufio&quot;
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;math&quot;
+	&quot;os&quot;
+	&quot;strconv&quot;
+)
+
+func Recover(fn func() error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf(&quot;відновлення після паніки: %v&quot;, p)
+		}
+	}()
+	return fn()
+}
+func WriteRoots(path string, nums []int) error {
+	return Recover(func() error {
+		if len(nums) == 0 {
+			return errors.New(&quot;порожня послідовність&quot;)
+		}
+		for _, n := range nums {
+			if n &lt; 0 {
+				return fmt.Errorf(&quot;квадратний корінь від&#x27;ємного числа %d&quot;, n)
+			}
+		}
+		f, e := os.Create(path)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		w := bufio.NewWriter(f)
+		for _, n := range nums {
+			if _, e = fmt.Fprintf(w, &quot;%.17g\n&quot;, math.Sqrt(float64(n))); e != nil {
+				return e
+			}
+		}
+		return w.Flush()
+	})
+}
+func Read(path string) (values []float64, err error) {
+	err = Recover(func() error {
+		f, e := os.Open(path)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		s := bufio.NewScanner(f)
+		for s.Scan() {
+			v, e := strconv.ParseFloat(s.Text(), 64)
+			if e != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return fmt.Errorf(&quot;некоректне число: %q&quot;, s.Text())
+			}
+			values = append(values, v)
+		}
+		if e = s.Err(); e != nil {
+			return e
+		}
+		if len(values) == 0 {
+			return errors.New(&quot;файл порожній&quot;)
+		}
+		return nil
+	})
+	return
+}
+func MinMaxSum(values []float64) (float64, error) {
+	if len(values) == 0 {
+		return 0, errors.New(&quot;немає чисел&quot;)
+	}
+	lo, hi := values[0], values[0]
+	for _, v := range values {
+		if v &lt; lo {
+			lo = v
+		}
+		if v &gt; hi {
+			hi = v
+		}
+	}
+	return lo + hi, nil
+}
+</pre></details><details open><summary>roots/roots.go</summary><pre>// Package roots локалізує корені та уточнює їх паралельно.
+package roots
+
+import (
+	&quot;errors&quot;
+	&quot;fmt&quot;
+	&quot;math&quot;
+	&quot;sort&quot;
+	&quot;sync&quot;
+)
+
+const Eps = 1e-5
+
+type Interval struct{ A, B float64 }
+type Result struct {
+	Interval                Interval
+	Method                  string
+	X, Residual, ExactError float64
+	Iterations              int
+	Err                     error
+}
+
+func F(x float64) float64          { return 5*math.Sin(x) - math.Cos(x) }
+func derivative(x float64) float64 { return 5*math.Cos(x) + math.Sin(x) }
+func Scan(a, b, h float64) ([]Interval, error) {
+	if !(a &lt; b &amp;&amp; h &gt; 0) || math.IsInf(a, 0) || math.IsInf(b, 0) || math.IsInf(h, 0) || math.IsNaN(h) || (b-a)/h &gt; 1e6 {
+		return nil, errors.New(&quot;некоректний інтервал чи крок&quot;)
+	}
+	var intervals []Interval
+	for x := a; x &lt; b; {
+		y := math.Min(x+h, b)
+		if y == x {
+			return nil, errors.New(&quot;занадто малий крок&quot;)
+		}
+		if F(x) == 0 {
+			intervals = append(intervals, Interval{x, x})
+		} else if F(x)*F(y) &lt; 0 {
+			intervals = append(intervals, Interval{x, y})
+		}
+		x = y
+	}
+	if F(b) == 0 {
+		intervals = append(intervals, Interval{b, b})
+	}
+	return intervals, nil
+}
+func exact(x float64) float64 {
+	base := math.Atan(0.2)
+	return base + math.Round((x-base)/math.Pi)*math.Pi
+}
+func finish(iv Interval, method string, x float64, i int) Result {
+	return Result{iv, method, x, math.Abs(F(x)), math.Abs(x - exact(x)), i, nil}
+}
+func failure(iv Interval, method string, e error) Result {
+	return Result{Interval: iv, Method: method, Err: e}
+}
+func iterate(iv Interval) (r Result) {
+	const name = &quot;Ітерацій&quot;
+	defer func() {
+		if p := recover(); p != nil {
+			r = failure(iv, name, fmt.Errorf(&quot;panic: %v&quot;, p))
+		}
+	}()
+	if iv.A == iv.B {
+		return finish(iv, name, iv.A, 0)
+	}
+	x := (iv.A + iv.B) / 2
+	// x(k+1)=x(k)-lambda*f(x(k)), знак lambda залежить від похідної.
+	lambda := 1 / math.Copysign(math.Sqrt(26), derivative(x))
+	// Для коротких відрізків локалізації похідна монотонного f не змінює знак.
+	for i := 1; i &lt;= 1000; i++ {
+		next := x - lambda*F(x)
+		if math.IsNaN(next) || math.IsInf(next, 0) || next &lt; iv.A-Eps || next &gt; iv.B+Eps {
+			return failure(iv, name, errors.New(&quot;ітерації вийшли за межі&quot;))
+		}
+		if math.Abs(next-x) &lt;= Eps &amp;&amp; math.Abs(F(next)) &lt;= Eps {
+			return finish(iv, name, next, i)
+		}
+		x = next
+	}
+	return failure(iv, name, errors.New(&quot;перевищено ліміт ітерацій&quot;))
+}
+func secant(iv Interval) (r Result) {
+	const name = &quot;Посічених&quot;
+	defer func() {
+		if p := recover(); p != nil {
+			r = failure(iv, name, fmt.Errorf(&quot;panic: %v&quot;, p))
+		}
+	}()
+	if iv.A == iv.B {
+		return finish(iv, name, iv.A, 0)
+	}
+	x0, x1 := iv.A, iv.B
+	for i := 1; i &lt;= 1000; i++ {
+		f0, f1 := F(x0), F(x1)
+		if math.Abs(f1) &lt;= Eps {
+			return finish(iv, name, x1, i-1)
+		}
+		den := f1 - f0
+		if math.Abs(den) &lt; 1e-15 {
+			return failure(iv, name, errors.New(&quot;нульовий знаменник&quot;))
+		}
+		next := x1 - f1*(x1-x0)/den
+		if math.IsNaN(next) || math.IsInf(next, 0) {
+			return failure(iv, name, errors.New(&quot;нечисловий результат&quot;))
+		}
+		if math.Abs(next-x1) &lt;= Eps &amp;&amp; math.Abs(F(next)) &lt;= Eps {
+			return finish(iv, name, next, i)
+		}
+		x0, x1 = x1, next
+	}
+	return failure(iv, name, errors.New(&quot;перевищено ліміт ітерацій&quot;))
+}
+func Parallel(intervals []Interval) []Result {
+	ch := make(chan Result)
+	var wg sync.WaitGroup
+	for _, iv := range intervals {
+		for _, method := range []func(Interval) Result{iterate, secant} {
+			wg.Add(1)
+			go func(iv Interval, method func(Interval) Result) { defer wg.Done(); ch &lt;- method(iv) }(iv, method)
+		}
+	}
+	go func() { wg.Wait(); close(ch) }()
+	var results []Result
+	for r := range ch {
+		results = append(results, r)
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Interval.A == results[j].Interval.A {
+			return results[i].Method &lt; results[j].Method
+		}
+		return results[i].Interval.A &lt; results[j].Interval.A
+	})
+	return results
+}
+</pre></details><h2>4. Результати виконання</h2><p>Мінімум числового файлу становить 1, максимум дорівнює √50, сума становить 8,07106781. Після вилучення двох фільмів з другої позиції та додавання нового запису залишилося три фільми. Сканування з кроком 0,1 виявило три корені. Метод простих ітерацій виконав 2, 3 і 2 кроки, метод посічених виконав по 2 кроки. Для цих даних посічені заощадили один крок, але найбільша абсолютна похибка сягнула 5,421·10⁻⁹ проти 4,441·10⁻¹⁶ для ітерацій. Обидва методи виконали вимогу 10⁻⁵.</p><h3>Виведення програми у файлі demo-output.txt</h3><img src="Result.png" alt="Result"><h2>5. Висновки</h2><p>Паралельне уточнення на трьох інтервалах дало шість порівнюваних результатів. Канал збирає відповіді від горутин, а збережений файл дозволяє перевірити їх за аналітичним розв’язком.</p></html>

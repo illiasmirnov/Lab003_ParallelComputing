@@ -1,0 +1,11 @@
+{
+  "Numbers":[1,4,9,16,25,36,2,50],
+  "Films":[
+    {"Title":"Ранкова зоря","Director":"Олена Коваль","Country":"Україна","Profitable":true},
+    {"Title":"Срібний вітер","Director":"Іван Бондар","Country":"Україна","Profitable":false},
+    {"Title":"Високі гори","Director":"Марія Лісова","Country":"Польща","Profitable":true},
+    {"Title":"Далеке море","Director":"Андрій Шевченко","Country":"Канада","Profitable":true}
+  ],
+  "DeleteN":2,"DeleteK":2,"InsertK":2,
+  "NewFilm":{"Title":"Нове місто","Director":"Ірина Мельник","Country":"Україна","Profitable":true}
+}

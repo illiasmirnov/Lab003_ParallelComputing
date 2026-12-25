@@ -1,0 +1,13 @@
+?   	Lab003_ParallelComputing	[no test files]
+=== RUN   TestFilms
+--- PASS: TestFilms (0.00s)
+PASS
+ok  	Lab003_ParallelComputing/filmfile	0.005s
+=== RUN   TestFile
+--- PASS: TestFile (0.00s)
+PASS
+ok  	Lab003_ParallelComputing/numfile	0.005s
+=== RUN   TestParallel
+--- PASS: TestParallel (0.00s)
+PASS
+ok  	Lab003_ParallelComputing/roots	0.006s
